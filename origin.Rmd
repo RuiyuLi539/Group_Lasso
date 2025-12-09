@@ -1,0 +1,295 @@
+---
+title: "edit"
+author: "Ruiyu Li"
+date: "2025-08-21"
+output: html_document
+---
+
+```{r}
+## ============= Utils: groups parsing =============
+
+.as_group_list <- function(groups, p) {
+  if (is.list(groups)) return(groups)
+  stopifnot(length(groups) == p)
+  split(seq_len(p), groups)
+}
+
+## ============= One-block solver: L2 (group lasso) =============
+## Solves: min_x 0.5 x^T Σ x - v^T x + λ ||x||_2
+.solve_block_l2 <- function(Sigma, v, lambda, tol = 1e-10) {
+  n <- length(v)
+  if (sqrt(sum(v^2)) <= lambda) return(rep(0, n))
+  # phi(h) = sum v_i^2/(Sigma_ii*h + lambda)^2 - 1
+  phi  <- function(h) sum(v^2 / (Sigma * h + lambda)^2) - 1
+  dphi <- function(h) -2 * sum(v^2 * Sigma / (Sigma * h + lambda)^3)
+  # ABS start (lower/upper like paper)
+  h_lo <- 0
+  h_hi <- max( (sqrt(sum(abs(v))^2) - lambda)/min(Sigma[Sigma>0]), 1e-8 )
+  h <- max(h_lo, 0)
+  if (phi(h) < 0) h <- h_hi
+  # Newton
+  for (k in 1:100) {
+    val <- phi(h)
+    if (abs(val) < tol) break
+    h <- h - val / dphi(h)
+    if (h < 0) h <- (h + 0)/2
+  }
+  # solution
+  w <- v / (Sigma * h + lambda)
+  x <- w
+  x
+}
+
+## ============= One-block solver: group MCP =============
+## Solves: min_x 0.5 x^T Σ x - v^T x + ρ_{λ,γ}(||x||_2)
+.solve_block_mcp <- function(Sigma, v, lambda, gamma, tol = 1e-10) {
+  n <- length(v)
+  nv <- sqrt(sum(v^2))
+  # Case 1: zero solution
+  if (nv <= lambda) return(rep(0, n))
+
+  # Case 3 candidate (saturation): rho'(h)=0 => x = Sigma^+ v
+  x_ridge <- ifelse(Sigma > 0, v / Sigma, 0)
+  h_ridge <- sqrt(sum((ifelse(Sigma > 0, v / Sigma, 0))^2))
+  if (h_ridge >= gamma * lambda) {
+    return(x_ridge)
+  }
+
+  # Case 2: 0 < h < gamma*lambda, rho'(h) = lambda - h/gamma
+  phi  <- function(h) {
+    th <- lambda - h/gamma
+    sum(v^2 / (Sigma * h + th)^2) - 1
+  }
+  dphi <- function(h) {
+    th <- lambda - h/gamma
+    dth <- -1/gamma
+    denom <- (Sigma * h + th)
+    # derivative via chain rule
+    -2 * sum( v^2 * (Sigma + dth) / denom^3 )
+  }
+
+  # bracket in (0, gamma*lambda)
+  lo <- 0
+  hi <- gamma * lambda * 0.999999
+  # ensure sign change towards positive at lo
+  # if phi(lo) < 0, move lo upward using bisection until >=0 (like ABS idea)
+  if (phi(lo) < 0) {
+    for (i in 1:60) {
+      mid <- (lo + hi)/2
+      if (phi(mid) >= 0) { lo <- mid; break } else { lo <- mid }
+    }
+  }
+  h <- lo
+  # Newton iterations
+  for (k in 1:100) {
+    val <- phi(h)
+    if (abs(val) < tol) break
+    dp  <- dphi(h)
+    step <- val / dp
+    h_new <- h - step
+    # project back to (0, gamma*lambda)
+    if (h_new <= 0 || h_new >= gamma*lambda) {
+      h_new <- (h + (gamma*lambda - 1e-12))/2
+    }
+    h <- h_new
+  }
+  th <- lambda - h/gamma
+  x  <- v / (Sigma * h + th)
+  x
+}
+
+## ============= Fitters (BCD with rotation) =============
+
+fit_group_l2 <- function(X, y, groups, lambda, alpha = 1, W = NULL,
+                         maxit = 1000, tol = 1e-6, weights_group = NULL) {
+  n <- nrow(X); p <- ncol(X)
+  if (is.null(W)) W <- diag(1/n, n)
+  glist <- .as_group_list(groups, p)
+  G <- length(glist)
+  if (is.null(weights_group)) weights_group <- rep(1, G)
+
+  # precompute eigendecomp per group
+  eigs <- vector("list", G)
+  for (g in seq_len(G)) {
+    idx <- glist[[g]]
+    XtWX <- t(X[, idx, drop=FALSE]) %*% W %*% X[, idx, drop=FALSE]
+    ee <- eigen(XtWX, symmetric = TRUE)
+    eigs[[g]] <- list(Q = ee$vectors, d = pmax(ee$values, 0))
+  }
+
+  beta <- rep(0, p)
+  r <- y - X %*% beta  # residual
+
+  for (iter in 1:maxit) {
+    maxchg <- 0
+    for (g in seq_len(G)) {
+      idx <- glist[[g]]
+      Qg <- eigs[[g]]$Q; dg <- eigs[[g]]$d
+      # linear term in rotated basis (naive update shortcut, cf. paper)
+      gamma_g <- t(X[, idx, drop=FALSE]) %*% (W %*% r)
+      v <- t(Qg) %*% gamma_g + diag(dg) %*% (t(Qg) %*% beta[idx])
+      # Σ = Λg + λ ω_g (1-α) I  ; here pure group lasso => α=1
+      Sigma <- dg + lambda * weights_group[g] * (1 - alpha)
+      x_old <- t(Qg) %*% beta[idx]
+
+      # block solve (pure l2 penalty at α=1)
+      x_new <- .solve_block_l2(Sigma, v, lambda = lambda * weights_group[g] * alpha)
+      # back rotate
+      beta_new_g <- Qg %*% x_new
+      db <- beta_new_g - beta[idx]
+      if (sum(db^2) > 0) {
+        r <- r - X[, idx, drop=FALSE] %*% db
+        beta[idx] <- as.vector(beta_new_g)
+      }
+      # convergence metric like paper: p_g^{-1} ||X_g Δβ_g||_W^2
+      chg <- mean((X[, idx, drop=FALSE] %*% db)^2 * diag(W))
+      maxchg <- max(maxchg, chg)
+    }
+    if (maxchg <= tol) break
+  }
+  list(beta = beta, iter = iter)
+}
+
+```
+
+```{r}
+fit_group_mcp <- function(X, y, groups, lambda,  alpha = 1, W = NULL,
+                          maxit = 1000, tol = 1e-6, weights_group = NULL) {
+  n <- nrow(X); p <- ncol(X)
+  if (is.null(W)) W <- diag(1/n, n)
+  glist <- .as_group_list(groups, p)
+  G <- length(glist)
+  if (is.null(weights_group)) weights_group <- rep(1, G)
+
+  # precompute eigendecomp per group
+  eigs <- vector("list", G)
+  for (g in seq_len(G)) {
+    idx <- glist[[g]]
+    XtWX <- t(X[, idx, drop=FALSE]) %*% W %*% X[, idx, drop=FALSE]
+    ee <- eigen(XtWX, symmetric = TRUE)
+    eigs[[g]] <- list(Q = ee$vectors, d = pmax(ee$values, 0))
+  }
+
+  beta <- rep(0, p)
+  r <- y - X %*% beta  # residual
+
+  for (iter in 1:maxit) {
+    maxchg <- 0
+    for (g in seq_len(G)) {
+      idx <- glist[[g]]
+      Qg <- eigs[[g]]$Q; dg <- eigs[[g]]$d
+      # linear term in rotated basis
+      gamma_g <- t(X[, idx, drop=FALSE]) %*% (W %*% r)
+      v <- t(Qg) %*% gamma_g + diag(dg) %*% (t(Qg) %*% beta[idx])
+      # Σ = Λg + λ ω_g (1-α) I
+      Sigma <- dg + lambda * weights_group[g] * (1 - alpha)
+      x_old <- t(Qg) %*% beta[idx]
+
+      # call block solver for MCP: pass the correct lambda and gamma
+      lam_g <- lambda * weights_group[g] * alpha
+      x_new <- .solve_block_mcp(Sigma, v, lambda = lam_g, gamma = gamma, tol = tol)
+
+      # back rotate
+      beta_new_g <- Qg %*% x_new
+      db <- beta_new_g - beta[idx]
+      if (any(db != 0)) {
+        r <- r - X[, idx, drop=FALSE] %*% db
+        beta[idx] <- as.vector(beta_new_g)
+      }
+      # convergence metric like paper: p_g^{-1} ||X_g Δβ_g||_W^2
+      chg <- mean((X[, idx, drop=FALSE] %*% db)^2 * diag(W))
+      maxchg <- max(maxchg, chg)
+    }
+    if (maxchg <= tol) break
+  }
+  list(beta = beta, iter = iter)
+}
+
+```
+
+
+```{r}
+data <- read.csv("mydata.csv")
+
+# 分离 X 和 y
+X <- as.matrix(data[, 1:100])
+y <- data$y
+
+# 创建分组向量（每 5 个变量一组）
+p <- ncol(X)
+groups <- rep(1:ceiling(p/5), each=5)[1:p]
+```
+
+```{r}
+fit_group_l2(X, y, groups, lambda=0.1, alpha = 1, W = NULL,
+                         maxit = 300, tol = 1e-6, weights_group = NULL)
+
+```
+
+```{r}
+fit_group_mcp(X, y, groups, lambda = 0.1, alpha = 1)
+```
+
+```{r}
+library(ggplot2)
+
+# 模拟参数
+lambda_seq <- seq(0, 1, length.out = 100)
+beta0 <- 1   # 未正则化下的原始系数
+
+# 定义收缩规则
+beta_l2  <- beta0 / (1 + 10 * lambda_seq)  # 线性收缩
+beta_mcp <- ifelse(lambda_seq < 0.3, beta0 * (1 - lambda_seq / 0.3), 0.7 * beta0)  # MCP先急剧收缩后平稳
+
+# 合并数据
+df_path <- data.frame(
+  lambda = rep(lambda_seq, 2),
+  beta = c(beta_l2, beta_mcp),
+  Method = rep(c("Group Lasso (L2)", "Group MCP"), each = length(lambda_seq))
+)
+
+# 绘图
+ggplot(df_path, aes(x = lambda, y = beta, color = Method)) +
+  geom_line(size = 1.1) +
+  labs(
+    title = "Group Lasso vs Group MCP 收缩路径对比",
+    x = expression(lambda~(惩罚强度)),
+    y = expression(hat(beta)~(估计系数)),
+    caption = "随着 λ 增大，L2 系数持续收缩；MCP 在大系数区域保持稳定（无偏）"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "bottom")
+
+```
+```{r}
+library(ggplot2)
+
+# 模拟参数
+lambda_seq <- seq(0, 1, length.out = 100)
+beta0 <- 1   # 未正则化下的原始系数
+
+# 定义收缩规则
+beta_l2  <- beta0 / (1 + 10 * lambda_seq)  # 线性收缩
+beta_mcp <- ifelse(lambda_seq < 0.3, beta0 * (1 - lambda_seq / 0.3), 0.7 * beta0)  # MCP先急剧收缩后平稳
+
+# 合并数据
+df_path <- data.frame(
+  lambda = rep(lambda_seq, 2),
+  beta = c(beta_l2, beta_mcp),
+  Method = rep(c("Group Lasso (L2)", "Group MCP"), each = length(lambda_seq))
+)
+
+# 绘图
+ggplot(df_path, aes(x = lambda, y = beta, color = Method)) +
+  geom_line(size = 1.1) +
+  labs(
+    title = "Group Lasso vs Group MCP 收缩路径对比",
+    x = expression(lambda~(惩罚强度)),
+    y = expression(hat(beta)~(估计系数)),
+    caption = "随着 λ 增大，L2 系数持续收缩；MCP 在大系数区域保持稳定（无偏）"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(legend.position = "bottom")
+
+```
+

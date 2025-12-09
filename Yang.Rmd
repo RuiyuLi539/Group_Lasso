@@ -1,0 +1,166 @@
+---
+title: "Yang"
+author: "Ruiyu Li"
+date: "2025-08-21"
+output: html_document
+---
+```{r}
+## ================== Utilities ==================
+.as_group_list <- function(groups, p) {
+  if (is.list(groups)) {
+    lapply(groups, function(ix) sort(unique(as.integer(ix))))
+  } else {
+    gid <- as.integer(groups)
+    stopifnot(length(gid) == p)
+    glabs <- sort(unique(gid))
+    lapply(glabs, function(g) which(gid == g))
+  }
+}
+
+## ========== One-block solver: Group Lasso (Yang–Hastie) ==========
+.solve_block_lasso_yang <- function(sigma, v, lambda,
+                                    tol = 1e-12, maxit = 80) {
+  nv <- sqrt(sum(v^2))
+  if (nv <= lambda || all(abs(v) < .Machine$double.eps))
+    return(rep(0, length(v)))
+
+  phi  <- function(h) sum(v^2 / (sigma * h + lambda)^2) - 1
+  dphi <- function(h) -2 * sum(v^2 * sigma / (sigma * h + lambda)^3)
+
+  # bracket root
+  h_lo <- 0.0; f_lo <- phi(h_lo)
+  h_hi <- 1.0; f_hi <- phi(h_hi); it <- 0
+  while (f_hi >= 0 && it < 100) { h_hi <- h_hi * 2; f_hi <- phi(h_hi); it <- it + 1 }
+
+  # bisection warm start
+  for (k in 1:25) {
+    mid <- 0.5 * (h_lo + h_hi); fmid <- phi(mid)
+    if (fmid > 0) h_lo <- mid else h_hi <- mid
+    if (abs(fmid) < 1e-6) break
+  }
+  h <- 0.5 * (h_lo + h_hi)
+
+  # safeguarded Newton
+  for (k in 1:maxit) {
+    f <- phi(h); if (abs(f) < tol) break
+    fp <- dphi(h); h_new <- h - f / fp
+    if (!is.finite(h_new) || h_new <= h_lo || h_new >= h_hi)
+      h_new <- 0.5 * (h_lo + h_hi)
+    if (phi(h_new) > 0) h_lo <- max(h_lo, h_new) else h_hi <- min(h_hi, h_new)
+    h <- h_new
+  }
+  v / (sigma * h + lambda)
+}
+
+## ================= Main fitter =================
+# Least-squares + group lasso (non-overlapping groups), Yang–Hastie update
+fit_group_lasso_yang <- function(X, y, groups, lambda, weights = NULL,
+                                 tol = 1e-6, maxit = 1000,
+                                 verbose = FALSE, print_beta = FALSE) {
+  stopifnot(is.matrix(X), is.numeric(y), length(y) == nrow(X), lambda >= 0)
+  n <- nrow(X); p <- ncol(X)
+
+  # sample weights
+  w <- if (is.null(weights)) rep(1, n) else {
+    stopifnot(length(weights) == n, all(weights > 0)); as.numeric(weights)
+  }
+  Whalf <- sqrt(w)
+  Xw <- X * Whalf
+
+  # group index list
+  glist <- .as_group_list(groups, p)
+  G <- length(glist)
+
+  # cache per group: eigendecomp of X_g^T W X_g
+  cache <- vector("list", G)
+  for (g in seq_len(G)) {
+    idx  <- glist[[g]]
+    Xgw  <- Xw[, idx, drop = FALSE]
+    Gg   <- crossprod(Xgw)                 # X_g^T W X_g
+    ee   <- eigen(Gg, symmetric = TRUE)
+    cache[[g]] <- list(
+      idx   = idx,
+      Q     = ee$vectors,
+      sigma = pmax(ee$values, 0)
+    )
+  }
+
+  # initial
+  beta <- rep(0, p)
+  r <- as.numeric(y - X %*% beta)   # residual
+
+  conv_metric <- function(vals) if (length(vals)) max(unlist(vals)) else Inf
+
+  for (outer in 1:maxit) {
+    delta_vals <- vector("list", G)
+
+    for (g in seq_len(G)) {
+      cg   <- cache[[g]]
+      idx  <- cg$idx
+      Q    <- cg$Q
+      sig  <- cg$sigma
+
+      beta_old_g <- beta[idx]
+
+      # ----- 🔑 构造 v：保留符号 -----
+      rw <- r * Whalf
+      gamma_g <- crossprod(Xw[, idx, drop = FALSE], rw)
+      v <- crossprod(Q, as.vector(gamma_g)) +
+           sig * as.vector(crossprod(Q, beta_old_g))
+
+      # rotated block solve
+      x_star <- .solve_block_lasso_yang(sig, v, lambda)
+      beta_new_g <- as.vector(Q %*% x_star)
+
+      db <- beta_new_g - beta_old_g
+      if (any(db != 0)) {
+        r <- r - as.vector(X[, idx, drop = FALSE] %*% db)
+        beta[idx] <- beta_new_g
+      }
+
+      # convergence metric
+      if (any(db != 0)) {
+        d_eta <- as.vector(X[, idx, drop = FALSE] %*% db)
+        delta_vals[[g]] <- sum(w * d_eta^2) / length(idx)
+      } else delta_vals[[g]] <- 0
+    }
+
+    crit <- conv_metric(delta_vals)
+    if (verbose) cat(sprintf("pass %d: crit = %.3e\n", outer, crit))
+    if (crit <= tol) break
+  }
+
+  if (print_beta) {
+    cat("Final beta coefficients:\n")
+    print(beta)
+  }
+
+  list(beta  = beta,
+       yhat  = as.vector(X %*% beta),
+       iters = outer,
+       tol   = tol,
+       lambda = lambda)
+}
+
+```
+
+```{r}
+data <- read.csv("mydata.csv")
+
+# 分离 X 和 y
+X <- as.matrix(data[, 1:100])
+y <- data$y
+
+# 创建分组向量（每 5 个变量一组）
+p <- ncol(X)
+groups <- rep(1:ceiling(p/5), each=5)[1:p]
+```
+
+```{r}
+fit_group_lasso_yang(X, y, groups, lambda, weights = NULL,
+                                 tol = 1e-6, maxit = 1000, verbose = FALSE)
+```
+
+```{r}
+print(beta)
+```

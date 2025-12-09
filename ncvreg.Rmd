@@ -1,0 +1,657 @@
+---
+title: "ncvreg"
+author: "Ruiyu Li"
+date: "2025-08-09"
+output: html_document
+---
+```{r}
+# 安装并加载ncvreg包（如果尚未安装）
+if (!require("ncvreg")) install.packages("ncvreg")
+library(ncvreg)
+
+# 加载内置数据集
+data(Prostate)  # 前列腺癌数据集
+head(Prostate)   # 查看数据结构
+
+# 准备数据
+X <- Prostate$X  # 预测变量矩阵 (8个临床指标)
+y <- Prostate$y               # 响应变量 (前列腺特异性抗原的对数值)
+
+# 拟合MCP惩罚回归模型
+fit_mcp <- ncvreg(X, y, 
+                  family = "gaussian",  # 连续型响应变量
+                  penalty = "MCP",      # 使用MCP惩罚
+                  gamma = 3)            # MCP形状参数（默认值）
+
+# 可视化系数路径
+plot(fit_mcp, main = "MCP Penalty Path")
+
+# 交叉验证选择最优lambda
+set.seed(123)  # 设置随机种子保证可重复性
+cv_fit <- cv.ncvreg(X, y, 
+                    family = "gaussian",
+                    penalty = "MCP",
+                    gamma = 3)
+
+# 绘制交叉验证误差
+plot(cv_fit, main = "Cross-Validation Error")
+
+# 打印最优lambda值
+cat("Optimal lambda:", round(cv_fit$lambda.min, 4), "\n")
+
+# 查看最优模型的系数
+coef_mcp <- coef(cv_fit, s = "lambda.min")
+print(coef_mcp)
+
+# 结果解读
+cat("\nSelected variables:")
+selected_vars <- names(coef_mcp[coef_mcp != 0])[-1]  # 排除截距项
+print(selected_vars)
+```
+```{r}
+# 安装并加载所需包
+if (!require("grpreg")) install.packages("grpreg")
+if (!require("ncvreg")) install.packages("ncvreg")
+library(grpreg)
+library(ncvreg)
+
+# 加载数据
+data(Prostate)
+X <- Prostate$X
+y <- Prostate$y
+
+# ================== 关键改造：定义变量分组 ==================
+# 假设我们有三个分组（实际分析中应根据变量特性分组）：
+# 组1: 临床测量 (lcavol, lweight)
+# 组2: 病理指标 (svi, lcp, gleason, pgg45)
+# 组3: 人口统计 (age, lbph)
+
+# 创建分组向量（顺序必须与X的列顺序一致）
+groups <- c(1, 1, 3, 3, 2, 2, 2, 2)  # 对应变量：lcavol,lweight,age,lbph,svi,lcp,gleason,pgg45
+
+# ================== 拟合Group MCP模型 ==================
+# 使用grpreg包进行分组惩罚
+fit_group_mcp <- grpreg(X, y, 
+                        group = groups,      # 指定分组
+                        penalty = "grMCP",    # 组MCP惩罚
+                        family = "gaussian",  # 连续响应
+                        gamma = 3)           # MCP形状参数
+
+# 可视化组系数路径
+plot(fit_group_mcp, main = "Group MCP Penalty Path")
+
+# 交叉验证选择最优lambda
+set.seed(123)
+cv_fit_group <- cv.grpreg(X, y, 
+                          group = groups,
+                          penalty = "grMCP",
+                          family = "gaussian",
+                          gamma = 3)
+
+# 绘制交叉验证误差
+plot(cv_fit_group, main = "Group MCP Cross-Validation")
+
+# 获取最优lambda下的系数
+coef_group <- coef(cv_fit_group, s = "lambda.min")
+print(coef_group)
+
+# 查看被选择的组
+selected_groups <- unique(groups[which(coef_group[-1] != 0)])  # 排除截距
+cat("\nSelected groups:", selected_groups)
+
+# ================== 结果解读 ==================
+# 创建分组标签
+group_labels <- c("临床测量", "病理指标", "人口统计")
+cat("\nSelected group labels:")
+print(group_labels[selected_groups])
+
+# 查看组内变量选择
+for(g in selected_groups){
+  idx <- which(groups == g)
+  group_vars <- colnames(X)[idx]
+  selected_in_group <- group_vars[coef_group[idx + 1] != 0]  # +1因为包含截距项
+  cat(sprintf("\nGroup %d (%s) selected variables: ", g, group_labels[g]))
+  print(selected_in_group)
+}
+```
+
+```{r}
+# 比较不同组惩罚方法
+penalties <- c("grLasso", "grMCP", "grSCAD")
+results <- list()
+
+for(p in penalties){
+  cv_fit <- cv.grpreg(X, y, group = groups, penalty = p)
+  coefs <- coef(cv_fit, s = "lambda.min")
+  results[[p]] <- list(
+    selected_groups = unique(groups[which(coefs[-1] != 0)]),
+    nonzero_coefs = sum(coefs != 0) - 1  # 排除截距
+  )
+}
+
+# 打印比较结果
+print(results)
+```
+```{r}
+# 安装并加载 ncvreg 包
+if (!require(ncvreg)) install.packages("ncvreg")
+library(ncvreg)
+
+# 读取数据
+data <- read.csv("mydata.csv")
+
+# 分离 X 和 y
+X <- as.matrix(data[, 1:100])
+y <- data$y
+
+# 创建分组向量（每 5 个变量一组）
+p <- ncol(X)
+group <- rep(1:ceiling(p/5), each=5)[1:p]
+
+# 设置迭代次数
+set.seed(123)
+n_iter <- 50
+
+# 存储每个变量被选中的次数
+selected_counts <- rep(0, p)
+
+# 存储最后一次迭代的 beta
+final_beta <- NULL
+
+for (i in 1:n_iter) {
+  # 随机抽取训练集（80%）
+  train_idx <- sample(1:nrow(X), size = floor(0.8 * nrow(X)))
+  X_train <- X[train_idx, ]
+  y_train <- y[train_idx]
+  
+  # group MCP 拟合
+  fit <- cv.ncvreg(
+    X_train, y_train,
+    family = "gaussian",
+    penalty = "MCP",
+    group = group,
+    gamma = 3
+  )
+  
+  # 提取最优 lambda 下的系数（包括截距）
+  coefs <- coef(fit, s = "lambda.min")
+  
+  # 更新选择计数（不包含截距）
+  selected_counts <- selected_counts + (coefs[-1] != 0)
+  
+  # 如果是最后一次迭代，记录 β
+  if (i == n_iter) {
+    final_beta <- coefs
+  }
+}
+
+# 计算选择比例
+selected_freq <- selected_counts / n_iter
+
+# 结果表（选择频率）
+results <- data.frame(
+  Variable = paste0("x", 1:p),
+  Group = group,
+  Selected_Count = selected_counts,
+  Selected_Freq = selected_freq
+)
+results <- results[order(-results$Selected_Freq), ]
+
+# 输出选择频率结果
+write.csv(results, "selection_frequency.csv", row.names = FALSE)
+
+# 输出最后一次迭代的 β 系数
+beta_df <- data.frame(
+  Variable = c("Intercept", paste0("x", 1:p)),
+  Beta = as.numeric(final_beta)
+)
+write.csv(beta_df, "final_iteration_beta.csv", row.names = FALSE)
+
+cat("选择频率结果已保存到 selection_frequency.csv\n")
+cat("最后一次迭代的 beta 系数已保存到 final_iteration_beta.csv\n")
+
+# 绘图
+barplot(results$Selected_Freq,
+        names.arg = results$Variable,
+        las = 2, cex.names = 0.6,
+        main = "Variable Selection Stability",
+        ylab = "Selection Frequency")
+
+```
+```{r}
+# --- Group Lasso via Yang & Hastie (2024) block update ---
+# Least squares loss, non-overlapping groups
+# X: n x p matrix; y: n-vector
+# groups: either a length-p integer vector of group ids (1..G), or a list of index vectors
+# lambda: scalar > 0
+# weights: optional n-vector of positive weights (diagonal W); default = 1 (identity)
+# tol: convergence tolerance as in Sec. 3.7; maxit: max outer BCD passes
+lambda = 1
+fit_group_lasso_yang <- function(X, y, groups, lambda, weights = NULL,
+                                 tol = 1e-6, maxit = 1000, verbose = FALSE) {
+  stopifnot(is.matrix(X), is.numeric(y), length(y) == nrow(X), lambda >= 0)
+  n <- nrow(X); p <- ncol(X)
+  if (is.null(weights)) {
+    w <- rep(1, n)
+  } else {
+    stopifnot(length(weights) == n, all(weights > 0))
+    w <- as.numeric(weights)
+  }
+  Whalf <- sqrt(w)                 # so we can use Xw := sqrt(W) * X; yw := sqrt(W) * y
+  Xw <- X * Whalf
+  yw <- y * Whalf
+
+  # build group index list
+  if (is.list(groups)) {
+    G <- length(groups)
+    gidx_list <- lapply(groups, function(ix) sort(unique(as.integer(ix))))
+  } else {
+    gid <- as.integer(groups); stopifnot(length(gid) == p)
+    glabs <- sort(unique(gid))
+    G <- length(glabs)
+    gidx_list <- lapply(glabs, function(g) which(gid == g))
+  }
+
+  # cache eigendecomp per group: Xg'WXg = Q %*% diag(sigma) %*% t(Q)
+  cache <- vector("list", G)
+  for (g in seq_len(G)) {
+    idx <- gidx_list[[g]]
+    Xgw <- Xw[, idx, drop = FALSE]
+    Gg <- crossprod(Xgw)                 # X_g^T W X_g
+    eig <- eigen(Gg, symmetric = TRUE)
+    Q <- eig$vectors
+    sigma <- pmax(eig$values, 0)         # non-negative by construction
+    cache[[g]] <- list(idx = idx, Q = Q, sigma = sigma, XgQ = X[, idx, drop = FALSE] %*% Q,
+                       Lambda = diag(sigma, nrow = length(sigma)))
+  }
+
+  # helper: solve block update in rotated basis (Σ diagonal)
+  # Inputs: sigma (vector), v (vector in same basis), lambda
+  # Output x_star (vector)
+  solve_block_diag <- function(sigma, v, lambda, eps_root = 1e-12) {
+    nv <- sqrt(sum(v^2))
+    if (nv <= lambda || all(abs(v) < .Machine$double.eps)) {
+      return(rep(0, length(v)))
+    }
+    # phi(h) = sum_i v_i^2 / (sigma_i * h + lambda)^2 - 1
+    phi  <- function(h) sum(v^2 / (sigma * h + lambda)^2) - 1
+    dphi <- function(h) -2 * sum(v^2 * sigma / (sigma * h + lambda)^3)
+
+    # monotone bisection to find h_low<=root<=h_high, starting from 0
+    h_low <- 0.0
+    f_low <- phi(h_low)    # > 0 by nv>lambda and (C) in the paper
+    # grow upper bound until phi(h_high) < 0
+    h_high <- 1.0
+    f_high <- phi(h_high)
+    it_guard <- 0
+    while (f_high >= 0 && it_guard < 100) {
+      h_high <- h_high * 2
+      f_high <- phi(h_high)
+      it_guard <- it_guard + 1
+    }
+    # bisection a few times to get a good Newton start
+    for (k in 1:25) {
+      h_mid <- 0.5 * (h_low + h_high)
+      f_mid <- phi(h_mid)
+      if (f_mid > 0) {
+        h_low <- h_mid
+      } else {
+        h_high <- h_mid
+      }
+      if (abs(f_mid) < 1e-6) break
+    }
+    h <- 0.5 * (h_low + h_high)
+
+    # safeguarded Newton (monotone decreasing φ ⇒ derivative < 0) per Thm 3.2
+    for (k in 1:50) {
+      f  <- phi(h)
+      if (abs(f) < 1e-12) break
+      fp <- dphi(h)
+      step <- -f / fp
+      h_new <- h + step
+      # keep inside [h_low, h_high]
+      if (h_new <= h_low || h_new >= h_high || !is.finite(h_new)) {
+        h_new <- 0.5 * (h_low + h_high)
+      }
+      # maintain bracket based on sign of φ
+      if (phi(h_new) > 0) h_low <- max(h_low, h_new) else h_high <- min(h_high, h_new)
+      h <- h_new
+    }
+
+    # back-substitute: x* = (Σ + λ h^{-1} I)^{-1} v
+    denom <- sigma * h + lambda
+    x <- v / denom
+    x
+  }
+
+  # initialize
+  beta <- rep(0, p)
+  r <- as.numeric(y - X %*% beta)   # residual in original (not weighted) space
+
+  conv_measure <- function(delta_eta_by_group) {
+    # as in Sec 3.7: max_g p_g^{-1} ||X_g (beta_new - beta_old)||_W^2
+    if (length(delta_eta_by_group) == 0) return(Inf)
+    max(unlist(delta_eta_by_group))
+  }
+
+  for (outer in 1:maxit) {
+    delta_list <- list()
+    for (g in seq_len(G)) {
+      cg <- cache[[g]]
+      idx <- cg$idx; Q <- cg$Q; sigma <- cg$sigma; XgQ <- cg$XgQ
+      beta_g_old <- beta[idx]
+
+      # prepare v in rotated basis (Eqn (4)→(5)): v = Q^T X_g^T W r + Λ Q^T beta_g
+      # Note r here is unweighted residual; X^T W r = (sqrt(W)X)^T (sqrt(W) r)
+      rw <- r * Whalf
+      gamma_g <- crossprod(Xw[, idx, drop = FALSE], rw)      # X_g^T W r
+      v <- crossprod(Q, as.vector(gamma_g)) + sigma * as.vector(crossprod(Q, beta_g_old))
+
+      # block solve in rotated basis
+      x_star <- solve_block_diag(sigma, v, lambda)
+
+      # map back: beta_g_new = Q x_star
+      beta_g_new <- as.vector(Q %*% x_star)
+
+      # residual update (naive): r <- r - X_g (beta_new - beta_old)
+      delta_beta_g <- beta_g_new - beta_g_old
+      if (any(delta_beta_g != 0)) {
+        r <- r - as.vector(X[, idx, drop = FALSE] %*% delta_beta_g)
+      }
+
+      # record convergence measure per Sec 3.7: p_g^{-1} ||X_g (Δβ_g)||_W^2
+      if (any(delta_beta_g != 0)) {
+        delta_eta <- X[, idx, drop = FALSE] %*% delta_beta_g
+        val <- sum(w * (delta_eta^2)) / length(idx)
+      } else {
+        val <- 0
+      }
+      delta_list[[g]] <- val
+
+      # write back
+      beta[idx] <- beta_g_new
+    }
+
+    crit <- conv_measure(delta_list)
+    if (verbose) cat(sprintf("pass %d: crit = %.3e\n", outer, crit))
+    if (crit <= tol) break
+  }
+
+  list(beta = beta,
+       yhat = as.vector(X %*% beta),
+       cache = cache,
+       lambda = lambda,
+       iters = outer,
+       tol = tol)
+}
+
+```
+
+```{r}
+set.seed(123)  # 保证可复现
+
+n <- 50   # 样本数
+p <- 6    # 总特征数
+
+# 构造 X
+X <- matrix(rnorm(n * p), nrow = n, ncol = p)
+
+# 分组方式（整数向量）
+groups <- c(1, 1,   # group 1: 列 1, 2
+            2, 2, 2, # group 2: 列 3, 4, 5
+            3)       # group 3: 列 6
+
+# 真实系数：group 1 有信号，group 2 零，group 3 有信号
+beta_true <- c(2, -1.5,   # group 1
+               0, 0, 0,   # group 2
+               3)         # group 3
+
+# 生成 y（加点噪声）
+y <- X %*% beta_true + rnorm(n, sd = 1)
+
+# 查看
+head(X)
+groups
+beta_true
+head(y)
+
+```
+
+
+```{r}
+fit_group_lasso_yang(X, y, groups, lambda, weights = NULL,
+                                 tol = 1e-6, maxit = 1000, verbose = FALSE)
+```
+
+```{r}
+## ============= Utils: groups parsing =============
+
+.as_group_list <- function(groups, p) {
+  if (is.list(groups)) return(groups)
+  stopifnot(length(groups) == p)
+  split(seq_len(p), groups)
+}
+
+## ============= One-block solver: L2 (group lasso) =============
+## Solves: min_x 0.5 x^T Σ x - v^T x + λ ||x||_2
+.solve_block_l2 <- function(Sigma, v, lambda, tol = 1e-10) {
+  n <- length(v)
+  if (sqrt(sum(v^2)) <= lambda) return(rep(0, n))
+  # phi(h) = sum v_i^2/(Sigma_ii*h + lambda)^2 - 1
+  phi  <- function(h) sum(v^2 / (Sigma * h + lambda)^2) - 1
+  dphi <- function(h) -2 * sum(v^2 * Sigma / (Sigma * h + lambda)^3)
+  # ABS start (lower/upper like paper)
+  h_lo <- 0
+  h_hi <- max( (sqrt(sum(abs(v))^2) - lambda)/min(Sigma[Sigma>0]), 1e-8 )
+  h <- max(h_lo, 0)
+  if (phi(h) < 0) h <- h_hi
+  # Newton
+  for (k in 1:100) {
+    val <- phi(h)
+    if (abs(val) < tol) break
+    h <- h - val / dphi(h)
+    if (h < 0) h <- (h + 0)/2
+  }
+  # solution
+  w <- v / (Sigma * h + lambda)
+  x <- w
+  x
+}
+
+## ============= One-block solver: group MCP =============
+## Solves: min_x 0.5 x^T Σ x - v^T x + ρ_{λ,γ}(||x||_2)
+.solve_block_mcp <- function(Sigma, v, lambda, gamma, tol = 1e-10) {
+  n <- length(v)
+  nv <- sqrt(sum(v^2))
+  # Case 1: zero solution
+  if (nv <= lambda) return(rep(0, n))
+
+  # Case 3 candidate (saturation): rho'(h)=0 => x = Sigma^+ v
+  x_ridge <- ifelse(Sigma > 0, v / Sigma, 0)
+  h_ridge <- sqrt(sum((ifelse(Sigma > 0, v / Sigma, 0))^2))
+  if (h_ridge >= gamma * lambda) {
+    return(x_ridge)
+  }
+
+  # Case 2: 0 < h < gamma*lambda, rho'(h) = lambda - h/gamma
+  phi  <- function(h) {
+    th <- lambda - h/gamma
+    sum(v^2 / (Sigma * h + th)^2) - 1
+  }
+  dphi <- function(h) {
+    th <- lambda - h/gamma
+    dth <- -1/gamma
+    denom <- (Sigma * h + th)
+    # derivative via chain rule
+    -2 * sum( v^2 * (Sigma + dth) / denom^3 )
+  }
+
+  # bracket in (0, gamma*lambda)
+  lo <- 0
+  hi <- gamma * lambda * 0.999999
+  # ensure sign change towards positive at lo
+  # if phi(lo) < 0, move lo upward using bisection until >=0 (like ABS idea)
+  if (phi(lo) < 0) {
+    for (i in 1:60) {
+      mid <- (lo + hi)/2
+      if (phi(mid) >= 0) { lo <- mid; break } else { lo <- mid }
+    }
+  }
+  h <- lo
+  # Newton iterations
+  for (k in 1:100) {
+    val <- phi(h)
+    if (abs(val) < tol) break
+    dp  <- dphi(h)
+    step <- val / dp
+    h_new <- h - step
+    # project back to (0, gamma*lambda)
+    if (h_new <= 0 || h_new >= gamma*lambda) {
+      h_new <- (h + (gamma*lambda - 1e-12))/2
+    }
+    h <- h_new
+  }
+  th <- lambda - h/gamma
+  x  <- v / (Sigma * h + th)
+  x
+}
+
+## ============= Fitters (BCD with rotation) =============
+
+fit_group_l2 <- function(X, y, groups, lambda, alpha = 1, W = NULL,
+                         maxit = 1000, tol = 1e-6, weights_group = NULL) {
+  n <- nrow(X); p <- ncol(X)
+  if (is.null(W)) W <- diag(1/n, n)
+  glist <- .as_group_list(groups, p)
+  G <- length(glist)
+  if (is.null(weights_group)) weights_group <- rep(1, G)
+
+  # precompute eigendecomp per group
+  eigs <- vector("list", G)
+  for (g in seq_len(G)) {
+    idx <- glist[[g]]
+    XtWX <- t(X[, idx, drop=FALSE]) %*% W %*% X[, idx, drop=FALSE]
+    ee <- eigen(XtWX, symmetric = TRUE)
+    eigs[[g]] <- list(Q = ee$vectors, d = pmax(ee$values, 0))
+  }
+
+  beta <- rep(0, p)
+  r <- y - X %*% beta  # residual
+
+  for (iter in 1:maxit) {
+    maxchg <- 0
+    for (g in seq_len(G)) {
+      idx <- glist[[g]]
+      Qg <- eigs[[g]]$Q; dg <- eigs[[g]]$d
+      # linear term in rotated basis (naive update shortcut, cf. paper)
+      gamma_g <- t(X[, idx, drop=FALSE]) %*% (W %*% r)
+      v <- t(Qg) %*% gamma_g + diag(dg) %*% (t(Qg) %*% beta[idx])
+      # Σ = Λg + λ ω_g (1-α) I  ; here pure group lasso => α=1
+      Sigma <- dg + lambda * weights_group[g] * (1 - alpha)
+      x_old <- t(Qg) %*% beta[idx]
+
+      # block solve (pure l2 penalty at α=1)
+      x_new <- .solve_block_l2(Sigma, v, lambda = lambda * weights_group[g] * alpha)
+      # back rotate
+      beta_new_g <- Qg %*% x_new
+      db <- beta_new_g - beta[idx]
+      if (sum(db^2) > 0) {
+        r <- r - X[, idx, drop=FALSE] %*% db
+        beta[idx] <- as.vector(beta_new_g)
+      }
+      # convergence metric like paper: p_g^{-1} ||X_g Δβ_g||_W^2
+      chg <- mean((X[, idx, drop=FALSE] %*% db)^2 * diag(W))
+      maxchg <- max(maxchg, chg)
+    }
+    if (maxchg <= tol) break
+  }
+  list(beta = beta, iter = iter)
+}
+
+fit_group_mcp <- function(X, y, groups, lambda, gamma = 3, W = NULL,
+                          maxit = 1000, tol = 1e-6, weights_group = NULL) {
+  n <- nrow(X); p <- ncol(X)
+  if (is.null(W)) W <- diag(1/n, n)
+  glist <- .as_group_list(groups, p)
+  G <- length(glist)
+  if (is.null(weights_group)) weights_group <- rep(1, G)
+
+  # eigendecomp per group
+  eigs <- vector("list", G)
+  for (g in seq_len(G)) {
+    idx <- glist[[g]]
+    XtWX <- t(X[, idx, drop=FALSE]) %*% W %*% X[, idx, drop=FALSE]
+    ee <- eigen(XtWX, symmetric = TRUE)
+    eigs[[g]] <- list(Q = ee$vectors, d = pmax(ee$values, 0))
+  }
+
+  beta <- rep(0, p)
+  r <- y - X %*% beta
+
+  for (iter in 1:maxit) {
+    maxchg <- 0
+    for (g in seq_len(G)) {
+      idx <- glist[[g]]
+      Qg <- eigs[[g]]$Q; dg <- eigs[[g]]$d
+      gamma_g <- t(X[, idx, drop=FALSE]) %*% (W %*% r)
+      v <- t(Qg) %*% gamma_g + diag(dg) %*% (t(Qg) %*% beta[idx])
+
+      # MCP 不含 ridge 部分 => 纯 Σ=Λ_g
+      Sigma <- dg
+      x_new <- .solve_block_mcp(Sigma, v, lambda = lambda * weights_group[g],
+                                gamma = gamma)
+      beta_new_g <- Qg %*% x_new
+      db <- beta_new_g - beta[idx]
+      if (sum(db^2) > 0) {
+        r <- r - X[, idx, drop=FALSE] %*% db
+        beta[idx] <- as.vector(beta_new_g)
+      }
+      chg <- mean((X[, idx, drop=FALSE] %*% db)^2 * diag(W))
+      maxchg <- max(maxchg, chg)
+    }
+    if (maxchg <= tol) break
+  }
+  list(beta = beta, iter = iter)
+}
+
+## ============= Demo data (与你之前的需求一致) =============
+set.seed(123)
+n <- 80; p <- 6
+X <- matrix(rnorm(n * p), n, p)
+groups <- c(1,1, 2,2,2, 3)
+beta_true <- c(2, -1.5, 0,0,0, 3)
+y <- as.vector(X %*% beta_true + rnorm(n, sd = 1))
+
+## ============= Run & compare =============
+lam <- 2.0
+fit_l2  <- fit_group_l2 (X, y, groups, lambda = lam, alpha = 1)
+fit_mcp <- fit_group_mcp(X, y, groups, lambda = lam, gamma = 3)
+
+beta_l2  <- fit_l2$beta
+beta_mcp <- fit_mcp$beta
+
+cat("iters(l2) =", fit_l2$iter, "\n")
+cat("iters(mcp)=", fit_mcp$iter, "\n")
+
+# simple metrics
+mse_l2  <- mean( (y - X %*% beta_l2 )^2 )
+mse_mcp <- mean( (y - X %*% beta_mcp)^2 )
+
+sel_true <- sapply(split(seq_len(p), groups), function(idx) any(beta_true[idx]!=0))
+sel_l2   <- sapply(split(seq_len(p), groups), function(idx) any(abs(beta_l2 [idx])>1e-6))
+sel_mcp  <- sapply(split(seq_len(p), groups), function(idx) any(abs(beta_mcp[idx])>1e-6))
+
+cat("MSE  l2 :", round(mse_l2, 3),  "\n")
+cat("MSE MCP :", round(mse_mcp, 3), "\n")
+cat("Group selection (true/l2/mcp):\n")
+print(rbind(true=sel_true, l2=sel_l2, mcp=sel_mcp))
+cat("||beta - beta_true|| (l2/mcp):",
+    round(sqrt(sum((beta_l2 - beta_true)^2)), 3), "/",
+    round(sqrt(sum((beta_mcp - beta_true)^2)), 3), "\n")
+
+```
+
+```{r}
+print(beta_df)
+```
+

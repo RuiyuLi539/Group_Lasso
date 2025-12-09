@@ -1,0 +1,231 @@
+---
+title: "MCP"
+author: "Ruiyu Li"
+date: "2025-08-21"
+output: html_document
+---
+
+```{r}
+## ================== Utilities ==================
+.as_group_list <- function(groups, p) {
+  if (is.list(groups)) {
+    lapply(groups, function(ix) sort(unique(as.integer(ix))))
+  } else {
+    gid <- as.integer(groups)
+    stopifnot(length(gid) == p)
+    glabs <- sort(unique(gid))
+    lapply(glabs, function(g) which(gid == g))
+  }
+}
+
+## ========== One-block solver: Group Lasso (Yang) ==========
+.solve_block_lasso_yang <- function(sigma, v, lambda,
+                                    tol = 1e-12, maxit = 80) {
+  nv <- sqrt(sum(v^2))
+  if (nv <= lambda || all(abs(v) < .Machine$double.eps)) return(rep(0, length(v)))
+  phi  <- function(h) sum(v^2 / (sigma * h + lambda)^2) - 1
+  dphi <- function(h) -2 * sum(v^2 * sigma / (sigma * h + lambda)^3)
+  h_lo <- 0.0; f_lo <- phi(h_lo)
+  h_hi <- 1.0; f_hi <- phi(h_hi); it <- 0
+  while (f_hi >= 0 && it < 100) { h_hi <- h_hi * 2; f_hi <- phi(h_hi); it <- it + 1 }
+  for (k in 1:25) {
+    h_mid <- 0.5 * (h_lo + h_hi); f_mid <- phi(h_mid)
+    if (f_mid > 0) h_lo <- h_mid else h_hi <- h_mid
+    if (abs(f_mid) < 1e-6) break
+  }
+  h <- 0.5 * (h_lo + h_hi)
+  for (k in 1:maxit) {
+    f <- phi(h); if (abs(f) < tol) break
+    fp <- dphi(h); h_new <- h - f / fp
+    if (!is.finite(h_new) || h_new <= h_lo || h_new >= h_hi) h_new <- 0.5 * (h_lo + h_hi)
+    if (phi(h_new) > 0) h_lo <- max(h_lo, h_new) else h_hi <- min(h_hi, h_new)
+    h <- h_new
+  }
+  v / (sigma * h + lambda)
+}
+
+## ========== One-block solver: Group MCP (formula (15)) ==========
+.solve_block_mcp_yang <- function(sigma, v, lambda, gamma,
+                                  tol = 1e-12, maxit = 80) {
+  stopifnot(lambda >= 0, gamma > 1)
+  nv <- sqrt(sum(v^2))
+  if (nv <= lambda) return(rep(0, length(v)))  # Case 1: 0
+
+  eps <- 1e-15
+  inv_sig <- ifelse(sigma > eps, 1 / sigma, 0)
+  # if any sigma==0 with nonzero v => ||Sigma^{-1} v|| = Inf → Case 3
+  if (any(sigma <= eps & abs(v) > eps)) {
+    nr <- Inf
+  } else {
+    nr <- sqrt(sum((v * inv_sig)^2))
+  }
+
+  if (nr >= gamma * lambda) {
+    # Case 3: x* = Sigma^{-1} v  (pseudo-inverse: zeros where sigma==0)
+    return(v * inv_sig)
+  }
+
+  # Case 2: solve for h in (0, gamma*lambda): phi(h)=0
+  phi  <- function(h) {
+    th <- lambda - h / gamma
+    den <- sigma * h + th
+    sum(v^2 / (den * den)) - 1
+  }
+  dphi <- function(h) {
+    th  <- lambda - h / gamma
+    dth <- -1 / gamma
+    den <- sigma * h + th
+    -2 * sum(v^2 * (sigma + dth) / (den^3))
+  }
+
+  lo <- 0.0
+  hi <- gamma * lambda * (1 - 1e-12)
+  flo <- phi(lo)                 # >= 0 under nv >= lambda
+  fhi <- phi(hi)                 # should be <= 0 in Case 2
+  tries <- 0
+  while (fhi >= 0 && tries < 60) { hi <- (lo + hi) / 2; fhi <- phi(hi); tries <- tries + 1 }
+
+  if (!(is.finite(flo) && is.finite(fhi)) || fhi >= 0) {
+    # extremely conservative fallback
+    h_safe <- gamma * lambda * 0.5
+    th <- lambda - h_safe / gamma
+    den <- sigma * h_safe + th
+    return(v / den)
+  }
+
+  # short bisection to seed Newton
+  for (k in 1:30) {
+    mid <- 0.5 * (lo + hi); fmid <- phi(mid)
+    if (fmid > 0) lo <- mid else hi <- mid
+    if (abs(fmid) < 1e-6) break
+  }
+  h <- 0.5 * (lo + hi)
+
+  # safeguarded Newton
+  for (k in 1:maxit) {
+    fh <- phi(h); if (abs(fh) < tol) break
+    dfh <- dphi(h)
+    h_new <- h - fh / dfh
+    if (!is.finite(h_new) || h_new <= lo || h_new >= hi) h_new <- 0.5 * (lo + hi)
+    if (phi(h_new) > 0) lo <- max(lo, h_new) else hi <- min(hi, h_new)
+    h <- h_new
+  }
+
+  th <- lambda - h / gamma
+  denom <- sigma * h + th
+  v / denom
+}
+
+## ================== Main fitter ==================
+# penalty = "mcp" (默认) 或 "lasso"
+fit_group_yang <- function(X, y, groups, lambda,
+                           penalty = c("mcp", "lasso"),
+                           gamma = 3,
+                           weights = NULL,
+                           tol = 1e-6, maxit = 1000,
+                           verbose = FALSE, print_beta = FALSE) {
+  penalty <- match.arg(penalty)
+  stopifnot(is.matrix(X), is.numeric(y), length(y) == nrow(X), lambda >= 0)
+  n <- nrow(X); p <- ncol(X)
+
+  # sample weights
+  w <- if (is.null(weights)) rep(1, n) else {
+    stopifnot(length(weights) == n, all(weights > 0)); as.numeric(weights)
+  }
+  Whalf <- sqrt(w)
+  Xw <- X * Whalf
+
+  # groups
+  gidx_list <- .as_group_list(groups, p)
+  G <- length(gidx_list)
+
+  # cache eigen per group on Xw
+  cache <- vector("list", G)
+  for (g in seq_len(G)) {
+    idx <- gidx_list[[g]]
+    Gg  <- crossprod(Xw[, idx, drop = FALSE])          # X_g^T W X_g
+    ee  <- eigen(Gg, symmetric = TRUE)
+    cache[[g]] <- list(idx = idx,
+                       Q = ee$vectors,
+                       sigma = pmax(ee$values, 0))
+  }
+
+  beta <- rep(0, p)
+  r <- as.numeric(y - X %*% beta)                      # unweighted residual
+
+  conv_measure <- function(delta_eta_by_group) {
+    if (length(delta_eta_by_group) == 0) return(Inf)
+    max(unlist(delta_eta_by_group))
+  }
+
+  for (outer in 1:maxit) {
+    delta_list <- vector("list", G)
+    for (g in seq_len(G)) {
+      cg <- cache[[g]]
+      idx <- cg$idx; Q <- cg$Q; sigma <- cg$sigma
+      beta_g_old <- beta[idx]
+
+      # v = Q^T (X_g^T W r) + Sigma * Q^T beta_g
+      rw <- r * Whalf
+      gamma_g <- crossprod(Xw[, idx, drop = FALSE], rw)
+      v <- crossprod(Q, as.vector(gamma_g)) + sigma * as.vector(crossprod(Q, beta_g_old))
+
+      # block-solve in rotated basis
+      x_star <- if (penalty == "lasso") {
+        .solve_block_lasso_yang(sigma, v, lambda)
+      } else {
+        .solve_block_mcp_yang(sigma, v, lambda, gamma)
+      }
+
+      # back-rotate & residual update
+      beta_g_new <- as.vector(Q %*% x_star)
+      db <- beta_g_new - beta_g_old
+      if (any(db != 0)) {
+        r <- r - as.vector(X[, idx, drop = FALSE] %*% db)
+        beta[idx] <- beta_g_new
+      }
+
+      # convergence metric: p_g^{-1} ||X_g Δβ_g||_W^2
+      if (any(db != 0)) {
+        delta_eta <- X[, idx, drop = FALSE] %*% db
+        delta_list[[g]] <- sum(w * (delta_eta^2)) / length(idx)
+      } else {
+        delta_list[[g]] <- 0
+      }
+    }
+    crit <- conv_measure(delta_list)
+    if (verbose) cat(sprintf("pass %d: crit = %.3e\n", outer, crit))
+    if (crit <= tol) break
+  }
+
+  if (print_beta) {
+    cat("Final beta coefficients:\n")
+    print(beta)
+  }
+
+  list(beta = beta,
+       yhat = as.vector(X %*% beta),
+       lambda = lambda, gamma = gamma,
+       iters = outer, tol = tol, penalty = penalty)
+}
+
+```
+
+```{r}
+data <- read.csv("mydata.csv")
+X <- as.matrix(data[, 1:100])
+y <- data$y
+p <- ncol(X)
+group <- rep(1:ceiling(p/5), each = 5)[1:p]
+
+# 直接跑 MCP 版本并打印最终 100 个 beta
+fit <- fit_group_yang(X, y, groups = group, lambda = 1,
+                      penalty = "mcp", gamma = 3,
+                      tol = 1e-6, maxit = 1000,
+                      verbose = TRUE, print_beta = TRUE)
+
+# 也可单独取出
+betas <- fit$beta
+
+```
+
